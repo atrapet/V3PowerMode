@@ -43,11 +43,187 @@ namespace V3PowerMode
 
     class EcException : Exception { public EcException(string m) : base(m) { } }
 
+    interface IEcBackend
+    {
+        string Name { get; }
+        int GetMode();          // 1..3, or 0 if unknown
+        void SetMode(int mode);
+        int GetFanRpm();
+        void Shutdown();
+    }
+
+    /// Picks the backend: PawnIO (works with Memory integrity / driver blocklist on) if installed with the
+    /// MinisforumV3EC module, otherwise Minisforum's WinRing0.
     static class Ec
     {
-        const ushort CMD = 0x6C, DATA = 0x68;
+        static IEcBackend backend;
         static readonly object Gate = new object();
+
+        public static string BackendName { get { return backend == null ? "none" : backend.Name; } }
+
+        public static void Init()
+        {
+            if (backend != null) return;
+            string pawnErr = null;
+            try { backend = PawnIoEc.TryCreate(); }
+            catch (Exception ex) { pawnErr = ex.Message; }
+            if (backend != null) return;
+            try { WinRing0Ec.Init(); backend = new WinRing0Ec(); }
+            catch (EcException ex)
+            {
+                if (pawnErr != null) throw new EcException("PawnIO: " + pawnErr + "\n\n" + ex.Message);
+                throw;
+            }
+        }
+
+        public static void Shutdown() { if (backend != null) { backend.Shutdown(); backend = null; } }
+        public static int GetMode() { lock (Gate) return backend.GetMode(); }
+        public static void SetMode(int mode)
+        {
+            if (mode < 1 || mode > 3) throw new ArgumentOutOfRangeException("mode");
+            lock (Gate) backend.SetMode(mode);
+        }
+        public static int GetFanRpm() { lock (Gate) return backend.GetFanRpm(); }
+
+        /// Applies the mode, then reads it back to verify (up to 3 attempts).
+        public static bool ApplyVerified(int mode)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    SetMode(mode);
+                    Thread.Sleep(300);
+                    if (GetMode() == mode) return true;
+                }
+                catch (EcException) { }
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+    }
+
+    /// PawnIO backend: runs the MinisforumV3EC module (ships next to the exe as MinisforumV3EC.bin, signed,
+    /// or MinisforumV3EC.amx, unsigned, which only loads with PawnIO's unrestricted edition).
+    class PawnIoEc : IEcBackend
+    {
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int OpenFn(out IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int LoadFn(IntPtr handle, byte[] blob, UIntPtr size);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CloseFn(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Ansi)]
+        delegate int ExecuteFn(IntPtr handle, string name, ulong[] input, UIntPtr inSize, ulong[] output, UIntPtr outSize, out UIntPtr returned);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryW(string path);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        readonly IntPtr handle;
+        readonly ExecuteFn execute;
+        readonly CloseFn close;
+        readonly Mutex ecMutex;
+
+        public string Name { get; private set; }
+
+        PawnIoEc(IntPtr handle, ExecuteFn execute, CloseFn close, string name)
+        {
+            this.handle = handle; this.execute = execute; this.close = close; Name = name;
+            // Convention shared by PawnIO users (LibreHardwareMonitor, FanControl...) to serialise EC access
+            ecMutex = new Mutex(false, "Global\\Access_EC");
+        }
+
+        static string FindModule(out bool signed)
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string bin = Path.Combine(dir, "MinisforumV3EC.bin");
+            string amx = Path.Combine(dir, "MinisforumV3EC.amx");
+            signed = File.Exists(bin);
+            return signed ? bin : File.Exists(amx) ? amx : null;
+        }
+
+        static string FindLib()
+        {
+            string loc = null;
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO"))
+                if (k != null) loc = k.GetValue("InstallLocation") as string;
+            if (string.IsNullOrEmpty(loc))
+                loc = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO");
+            string lib = Path.Combine(loc, "PawnIOLib.dll");
+            return File.Exists(lib) ? lib : null;
+        }
+
+        static T Fn<T>(IntPtr lib, string name) where T : class
+        {
+            IntPtr p = GetProcAddress(lib, name);
+            if (p == IntPtr.Zero) throw new EcException("PawnIOLib: missing " + name);
+            return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        }
+
+        /// Returns null when PawnIO or the module is not installed; throws if they are but loading fails.
+        public static PawnIoEc TryCreate()
+        {
+            bool signed;
+            string module = FindModule(out signed);
+            string libPath = FindLib();
+            if (module == null || libPath == null) return null;
+
+            IntPtr lib = LoadLibraryW(libPath);
+            if (lib == IntPtr.Zero) throw new EcException("cannot load " + libPath);
+            var open = Fn<OpenFn>(lib, "pawnio_open");
+            var load = Fn<LoadFn>(lib, "pawnio_load");
+            var exec = Fn<ExecuteFn>(lib, "pawnio_execute");
+            var close = Fn<CloseFn>(lib, "pawnio_close");
+
+            byte[] blob = File.ReadAllBytes(module);
+            // A raw .amx starts with its size then the 0xF1E1 magic: prepend an empty signature header
+            if (blob.Length > 6 && blob[4] == 0xE1 && blob[5] == 0xF1)
+            {
+                var b = new byte[blob.Length + 4];
+                Buffer.BlockCopy(blob, 0, b, 4, blob.Length);
+                blob = b;
+            }
+
+            IntPtr h;
+            int hr = open(out h);
+            if (hr < 0) throw new EcException(string.Format("pawnio_open failed (0x{0:X8})", hr));
+            hr = load(h, blob, (UIntPtr)blob.Length);
+            if (hr < 0)
+            {
+                close(h);
+                throw new EcException(string.Format("loading {0} failed (0x{1:X8}){2}", Path.GetFileName(module), hr,
+                    signed ? "" : " - unsigned modules need PawnIO's unrestricted edition"));
+            }
+            return new PawnIoEc(h, exec, close, "PawnIO" + (signed ? "" : " (unsigned module)"));
+        }
+
+        ulong[] Call(string fn, ulong[] input, int outCells)
+        {
+            var output = new ulong[Math.Max(outCells, 1)];
+            UIntPtr ret;
+            bool owned = false;
+            try
+            {
+                try { owned = ecMutex.WaitOne(1000); } catch (AbandonedMutexException) { owned = true; }
+                int hr = execute(handle, fn, input ?? new ulong[1], (UIntPtr)(input == null ? 0 : input.Length),
+                    output, (UIntPtr)outCells, out ret);
+                if (hr < 0) throw new EcException(string.Format("{0} failed (0x{1:X8})", fn, hr));
+            }
+            finally { if (owned) ecMutex.ReleaseMutex(); }
+            return output;
+        }
+
+        public int GetMode() { return (int)Call("ioctl_get_thermal_mode", null, 1)[0]; }
+        public void SetMode(int mode) { Call("ioctl_set_thermal_mode", new[] { (ulong)mode }, 0); }
+        public int GetFanRpm() { return (int)Call("ioctl_read_fans", null, 2)[0]; }
+        public void Shutdown() { try { close(handle); } catch { } ecMutex.Dispose(); }
+    }
+
+    /// WinRing0 backend (Minisforum's build of the driver). Needs Memory integrity and the
+    /// Microsoft Vulnerable Driver Blocklist turned off.
+    class WinRing0Ec : IEcBackend
+    {
+        const ushort CMD = 0x6C, DATA = 0x68;
         static bool ready;
+
+        public string Name { get { return "WinRing0"; } }
 
         public static void Init()
         {
@@ -66,7 +242,7 @@ namespace V3PowerMode
             ready = true;
         }
 
-        public static void Shutdown() { if (ready) { Ols.DeinitializeOls(); ready = false; } }
+        public void Shutdown() { if (ready) { Ols.DeinitializeOls(); ready = false; } }
 
         static void WaitIbfClear()
         {
@@ -104,47 +280,20 @@ namespace V3PowerMode
         }
 
         /// 1..3, or 0 if unknown
-        public static int GetMode()
+        public int GetMode()
         {
-            lock (Gate)
-            {
-                byte r = Query(0xDE, 0x04);
-                if (r >= 0xB0 && r <= 0xB2) return r - 0xB0 + 1;
-                return 0;
-            }
+            byte r = Query(0xDE, 0x04);
+            if (r >= 0xB0 && r <= 0xB2) return r - 0xB0 + 1;
+            return 0;
         }
 
-        public static void SetMode(int mode)
-        {
-            if (mode < 1 || mode > 3) throw new ArgumentOutOfRangeException("mode");
-            lock (Gate) { Send(0xDE, (byte)mode); }
-        }
+        public void SetMode(int mode) { Send(0xDE, (byte)mode); }
 
-        public static int GetFanRpm()
+        public int GetFanRpm()
         {
-            lock (Gate)
-            {
-                int lo = Query(0xD5, 0x18);
-                int hi = Query(0xD5, 0x19);
-                return (hi << 8) | lo;
-            }
-        }
-
-        /// Applies the mode, then reads it back to verify (up to 3 attempts).
-        public static bool ApplyVerified(int mode)
-        {
-            for (int attempt = 0; attempt < 3; attempt++)
-            {
-                try
-                {
-                    SetMode(mode);
-                    Thread.Sleep(300);
-                    if (GetMode() == mode) return true;
-                }
-                catch (EcException) { }
-                Thread.Sleep(300);
-            }
-            return false;
+            int lo = Query(0xD5, 0x18);
+            int hi = Query(0xD5, 0x19);
+            return (hi << 8) | lo;
         }
     }
 
@@ -348,6 +497,7 @@ namespace V3PowerMode
                 UpdateMenu();
             });
             m.Items.Add(startupItem);
+            m.Items.Add(new ToolStripMenuItem(L.T("Restart into BIOS…", "Redémarrer dans le BIOS…"), null, (s, e) => RestartToFirmware()));
             m.Items.Add(new ToolStripMenuItem(L.T("Exit", "Quitter"), null, (s, e) => ExitThread()));
             m.Opening += (s, e) => UpdateMenu();
             tray.ContextMenuStrip = m;
@@ -440,6 +590,26 @@ namespace V3PowerMode
             }
         }
 
+        void RestartToFirmware()
+        {
+            var answer = MessageBox.Show(
+                L.T("Restart now and open the BIOS / UEFI settings?\n\nSave your work first: the PC restarts immediately.",
+                    "Redémarrer maintenant et ouvrir les réglages du BIOS / UEFI ?\n\nEnregistrez votre travail : le PC redémarre immédiatement."),
+                "V3 Power Mode", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.OK) return;
+            try
+            {
+                var psi = new ProcessStartInfo("shutdown.exe", "/r /fw /t 0") { UseShellExecute = false, CreateNoWindow = true };
+                using (var p = Process.Start(psi))
+                {
+                    p.WaitForExit(5000);
+                    if (p.HasExited && p.ExitCode != 0)
+                        Balloon(L.T("Error", "Erreur"), "shutdown /r /fw: " + p.ExitCode, ToolTipIcon.Error);
+                }
+            }
+            catch (Exception ex) { Balloon(L.T("Error", "Erreur"), ex.Message, ToolTipIcon.Error); }
+        }
+
         void Balloon(string title, string text, ToolTipIcon icon)
         {
             tray.BalloonTipTitle = title; tray.BalloonTipText = text; tray.BalloonTipIcon = icon;
@@ -509,7 +679,7 @@ namespace V3PowerMode
                     Ec.Init();
                     if (a == "status")
                     {
-                        Console.WriteLine("mode=" + Ec.GetMode() + " fan=" + Ec.GetFanRpm());
+                        Console.WriteLine("backend=" + Ec.BackendName + " mode=" + Ec.GetMode() + " fan=" + Ec.GetFanRpm());
                         return 0;
                     }
                     int mode;

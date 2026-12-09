@@ -13,6 +13,7 @@ It's a ~20 KB system tray app instead of the 150 MB Electron app. It exists beca
 - **Optional "Auto AC / battery":** pick a mode for each power source.
 - **Starts with Windows** through a scheduled task, so there's no UAC prompt at every logon.
 - **Command line:** `V3PowerMode.exe silent|balanced|performance|status`
+- **"Restart into BIOS"** menu item, with a confirmation prompt.
 - **No mode lock:** unlike Minisforum Space, Performance mode is not blocked on battery.
 - **Languages:** English UI, French when Windows is in French.
 
@@ -20,7 +21,9 @@ It's a ~20 KB system tray app instead of the 150 MB Electron app. It exists beca
 
 Minisforum Space talks to the embedded controller (EC) through the **WinRing0** kernel driver. Recent Windows 11 updates add WinRing0 to the **Microsoft Vulnerable Driver Blocklist** because of [CVE-2020-14979](https://nvd.nist.gov/vuln/detail/CVE-2020-14979). The driver no longer loads, so Minisforum Space fails silently or does not start at all.
 
-There is currently no alternative path. There's no vendor WMI interface, and no AMD PMF driver that would tie the Windows power slider to the firmware modes. The EC channel the V3 uses (ports `0x68/0x6C`) is not covered by [PawnIO](https://github.com/namazso/PawnIO.Modules)'s signed EC module, which only allows the standard `0x62/0x66` ports.
+**Work in progress, no security trade-off needed:** a [PawnIO module for the V3](https://github.com/namazso/PawnIO.Modules/pull/181) has been submitted upstream. PawnIO is the signed WinRing0 replacement used by LibreHardwareMonitor and FanControl. V3PowerMode already supports it: once the module is released and signed, putting `MinisforumV3EC.bin` next to the exe makes the app use PawnIO instead of WinRing0, with Memory integrity and the driver blocklist left **on**.
+
+Until then, there is no alternative path. There's no vendor WMI interface, and no AMD PMF driver that would tie the Windows power slider to the firmware modes. The EC channel the V3 uses (ports `0x68/0x6C`) is not covered by [PawnIO](https://github.com/namazso/PawnIO.Modules)'s signed EC module, which only allows the standard `0x62/0x66` ports.
 
 ## ⚠️ Requirements and security trade-off
 

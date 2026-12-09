@@ -31,7 +31,20 @@ To let WinRing0 load, turn off **both** of these in **Windows Security > Device 
 
 **This lowers your system's security.** While the driver is loaded, any process on the machine can abuse it to read and write physical memory. V3PowerMode unloads the driver when you exit it, but it is normally running all the time. Only do this if you understand and accept the risk.
 
-## Build
+## Install (easy way)
+
+1. Make sure **Minisforum Space is installed**: V3PowerMode uses its signed WinRing0 driver, which is not redistributed here. You can uninstall Minisforum Space afterwards.
+2. Download `V3PowerMode-vX.Y.Z.zip` from the [latest release](https://github.com/atrapet/V3PowerMode/releases/latest) and extract it.
+3. Double-click **`Install.cmd`** and accept the admin prompt.
+4. If the installer reports that Windows will block the driver, it opens the Core isolation page for you. Turn off the two settings described above, then reboot.
+
+The app starts automatically after logon. Look for the colored badge in the system tray; it may be hidden under the `^` arrow.
+
+To uninstall, double-click `Uninstall.cmd`. A copy is also kept in `C:\Program Files\V3PowerMode`.
+
+The exe isn't code-signed, so Windows SmartScreen may say *"Windows protected your PC"*. Click **More info → Run anyway**, or build it yourself from source (see below).
+
+## Build from source
 
 You don't need to install anything. The build uses `csc.exe` from .NET Framework 4.x, which ships with Windows.
 
@@ -43,15 +56,7 @@ build.cmd
 
 This produces `bin\V3PowerMode.exe` and copies the driver files next to it.
 
-## Install
-
-From an **elevated** PowerShell in the repository folder:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
-
-This:
+Then double-click `Install.cmd`, or run `install.ps1` from an elevated PowerShell. The installer:
 
 - copies the app to `C:\Program Files\V3PowerMode`;
 - disables Minisforum Space autostart (without uninstalling it);
@@ -59,12 +64,6 @@ This:
 - starts the app.
 
 Settings are stored in `%APPDATA%\V3PowerMode\settings.ini`.
-
-To uninstall:
-
-1. Run `schtasks /delete /tn V3PowerMode /f` from an elevated prompt.
-2. Exit the app from its tray menu.
-3. Delete `C:\Program Files\V3PowerMode`.
 
 ## EC protocol
 

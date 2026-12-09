@@ -43,12 +43,22 @@ namespace V3PowerMode
 
     class EcException : Exception { public EcException(string m) : base(m) { } }
 
+    /// Fan speeds (RPM) and temperatures (°C) reported by the EC; -1 = unknown / not available.
+    struct Sensors
+    {
+        public int CpuFan, SysFan, CpuTemp, SysTemp;
+        public static readonly Sensors Unknown = new Sensors { CpuFan = -1, SysFan = -1, CpuTemp = -1, SysTemp = -1 };
+
+        public static int Rpm(long v) { return v < 0 || v >= 0xFFFF ? -1 : (int)v; }          // BIOS shows 0xFFFF as N/A
+        public static int Temp(long v) { return v <= 0 || v > 125 ? -1 : (int)v; }
+    }
+
     interface IEcBackend
     {
         string Name { get; }
         int GetMode();          // 1..3, or 0 if unknown
         void SetMode(int mode);
-        int GetFanRpm();
+        Sensors ReadSensors();
         void Shutdown();
     }
 
@@ -83,7 +93,7 @@ namespace V3PowerMode
             if (mode < 1 || mode > 3) throw new ArgumentOutOfRangeException("mode");
             lock (Gate) backend.SetMode(mode);
         }
-        public static int GetFanRpm() { lock (Gate) return backend.GetFanRpm(); }
+        public static Sensors ReadSensors() { lock (Gate) return backend.ReadSensors(); }
 
         /// Applies the mode, then reads it back to verify (up to 3 attempts).
         public static bool ApplyVerified(int mode)
@@ -212,7 +222,13 @@ namespace V3PowerMode
 
         public int GetMode() { return (int)Call("ioctl_get_thermal_mode", null, 1)[0]; }
         public void SetMode(int mode) { Call("ioctl_set_thermal_mode", new[] { (ulong)mode }, 0); }
-        public int GetFanRpm() { return (int)Call("ioctl_read_fans", null, 2)[0]; }
+        public Sensors ReadSensors()
+        {
+            var s = Sensors.Unknown;
+            try { var f = Call("ioctl_read_fans", null, 2); s.CpuFan = Sensors.Rpm((long)f[0]); s.SysFan = Sensors.Rpm((long)f[1]); } catch (EcException) { }
+            try { var t = Call("ioctl_read_temps", null, 2); s.CpuTemp = Sensors.Temp((long)t[0]); s.SysTemp = Sensors.Temp((long)t[1]); } catch (EcException) { }
+            return s;
+        }
         public void Shutdown() { try { close(handle); } catch { } ecMutex.Dispose(); }
     }
 
@@ -289,18 +305,85 @@ namespace V3PowerMode
 
         public void SetMode(int mode) { Send(0xDE, (byte)mode); }
 
-        public int GetFanRpm()
+        /// 16-bit fan value: high, low, then high again (retry if the high byte changed in between)
+        static int ReadFan(byte loIdx, byte hiIdx)
         {
-            int lo = Query(0xD5, 0x18);
-            int hi = Query(0xD5, 0x19);
-            return (hi << 8) | lo;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                int hi1 = Query(0xD5, hiIdx), lo = Query(0xD5, loIdx), hi2 = Query(0xD5, hiIdx);
+                if (hi1 == hi2) return Sensors.Rpm((hi1 << 8) | lo);
+            }
+            return -1;
+        }
+
+        public Sensors ReadSensors()
+        {
+            var s = Sensors.Unknown;
+            try { s.CpuFan = ReadFan(0x18, 0x19); s.SysFan = ReadFan(0x16, 0x17); } catch (EcException) { }
+            try { s.CpuTemp = Sensors.Temp(Query(0xDD, 0x20)); s.SysTemp = Sensors.Temp(Query(0xDD, 0x21)); } catch (EcException) { }
+            return s;
+        }
+    }
+
+    /// Refresh rate of the built-in panel (2560x1600: 60 or 165 Hz), via the documented display-settings API.
+    static class Display
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency, dmICMMethod, dmICMIntent,
+                dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string dev, int mode, ref DEVMODE dm);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsExW(string dev, ref DEVMODE dm, IntPtr hwnd, int flags, IntPtr param);
+        const int ENUM_CURRENT_SETTINGS = -1, DM_DISPLAYFREQUENCY = 0x400000, CDS_UPDATEREGISTRY = 1, DISP_CHANGE_SUCCESSFUL = 0;
+
+        static DEVMODE Cur()
+        {
+            var dm = new DEVMODE { dmSize = (short)Marshal.SizeOf(typeof(DEVMODE)) };
+            EnumDisplaySettingsW(null, ENUM_CURRENT_SETTINGS, ref dm);
+            return dm;
+        }
+
+        public static int Current() { return Cur().dmDisplayFrequency; }
+
+        /// Refresh rates offered at the current resolution and colour depth, ascending.
+        public static List<int> Frequencies()
+        {
+            var cur = Cur();
+            var set = new SortedSet<int>();
+            var dm = new DEVMODE { dmSize = cur.dmSize };
+            for (int i = 0; EnumDisplaySettingsW(null, i, ref dm); i++)
+                if (dm.dmPelsWidth == cur.dmPelsWidth && dm.dmPelsHeight == cur.dmPelsHeight &&
+                    dm.dmBitsPerPel == cur.dmBitsPerPel && dm.dmDisplayFrequency > 1)
+                    set.Add(dm.dmDisplayFrequency);
+            return new List<int>(set);
+        }
+
+        /// Lowest rate on battery, highest on AC. Returns the rate set, or 0 if nothing changed.
+        public static int ApplyForPower(bool onBattery)
+        {
+            var f = Frequencies();
+            if (f.Count < 2) return 0;
+            int want = onBattery ? f[0] : f[f.Count - 1];
+            var dm = Cur();
+            if (dm.dmDisplayFrequency == want) return 0;
+            dm.dmDisplayFrequency = want;
+            dm.dmFields = DM_DISPLAYFREQUENCY;
+            return ChangeDisplaySettingsExW(null, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero) == DISP_CHANGE_SUCCESSFUL ? want : 0;
         }
     }
 
     class Settings
     {
         public int Mode = 2, AcMode = 3, DcMode = 2;
-        public bool Auto = false;
+        public bool Auto = false, AutoHz = false;
 
         static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "V3PowerMode"); } }
         static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
@@ -321,6 +404,7 @@ namespace V3PowerMode
                     else if (k == "AcMode" && n >= 1 && n <= 3) s.AcMode = n;
                     else if (k == "DcMode" && n >= 1 && n <= 3) s.DcMode = n;
                     else if (k == "Auto") s.Auto = v == "1";
+                    else if (k == "AutoHz") s.AutoHz = v == "1";
                 }
             }
             catch { }
@@ -333,7 +417,7 @@ namespace V3PowerMode
             {
                 Directory.CreateDirectory(Dir);
                 File.WriteAllLines(FilePath, new[] {
-                    "Mode=" + Mode, "AcMode=" + AcMode, "DcMode=" + DcMode, "Auto=" + (Auto ? "1" : "0") });
+                    "Mode=" + Mode, "AcMode=" + AcMode, "DcMode=" + DcMode, "Auto=" + (Auto ? "1" : "0"), "AutoHz=" + (AutoHz ? "1" : "0") });
             }
             catch { }
         }
@@ -409,10 +493,11 @@ namespace V3PowerMode
         readonly Control invoker = new Control();
 
         ToolStripMenuItem[] modeItems = new ToolStripMenuItem[4];
-        ToolStripMenuItem fanItem, statusItem, autoItem, startupItem;
+        ToolStripMenuItem cpuItem, sysItem, statusItem, autoItem, autoHzItem, startupItem;
         ToolStripMenuItem[] acItems = new ToolStripMenuItem[4], dcItems = new ToolStripMenuItem[4];
         Font regularFont, boldFont;
-        int currentMode = 0, fanRpm = -1;
+        int currentMode = 0;
+        Sensors sensors = Sensors.Unknown;
         bool busy;
 
         public TrayApp()
@@ -444,6 +529,7 @@ namespace V3PowerMode
 
             // on launch, re-apply the wanted mode (the firmware does not always keep it)
             ApplyDesired();
+            ApplyDisplay();
         }
 
         int Desired()
@@ -459,9 +545,11 @@ namespace V3PowerMode
             regularFont = new Font(m.Font, FontStyle.Regular);
             boldFont = new Font(m.Font, FontStyle.Bold);
             statusItem = new ToolStripMenuItem("Mode: ?") { Enabled = false };
-            fanItem = new ToolStripMenuItem(L.T("Fan: ?", "Ventilateur : ?")) { Enabled = false };
+            cpuItem = new ToolStripMenuItem("CPU") { Enabled = false };
+            sysItem = new ToolStripMenuItem(L.T("System", "Système")) { Enabled = false };
             m.Items.Add(statusItem);
-            m.Items.Add(fanItem);
+            m.Items.Add(cpuItem);
+            m.Items.Add(sysItem);
             m.Items.Add(new ToolStripSeparator());
             for (int i = 1; i <= 3; i++)
             {
@@ -488,6 +576,12 @@ namespace V3PowerMode
             }
             m.Items.Add(ac);
             m.Items.Add(dc);
+            autoHzItem = new ToolStripMenuItem(L.T("Screen: low Hz on battery", "Écran : Hz réduits sur batterie"), null, (s, e) =>
+            {
+                settings.AutoHz = !settings.AutoHz; settings.Save(); UpdateMenu();
+                if (settings.AutoHz) ApplyDisplay();
+            });
+            m.Items.Add(autoHzItem);
             m.Items.Add(new ToolStripSeparator());
 
             startupItem = new ToolStripMenuItem(L.T("Start with Windows", "Démarrer avec Windows"), null, (s, e) =>
@@ -514,8 +608,9 @@ namespace V3PowerMode
             }
             autoItem.Checked = settings.Auto;
             statusItem.Text = L.T("Mode: ", "Mode : ") + Names[currentMode] + (busy ? L.T(" (switching…)", " (changement…)") : "");
-            fanItem.Text = L.T("Fan: ", "Ventilateur : ") +
-                (fanRpm < 0 ? "?" : fanRpm == 0 ? L.T("stopped", "arrêté") : fanRpm + L.T(" RPM", " tr/min"));
+            autoHzItem.Checked = settings.AutoHz;
+            cpuItem.Text = "CPU : " + SensorText(sensors.CpuTemp, sensors.CpuFan);
+            sysItem.Text = L.T("System: ", "Système : ") + SensorText(sensors.SysTemp, sensors.SysFan);
             try { startupItem.Checked = Startup.IsEnabled(); } catch { }
         }
 
@@ -556,10 +651,10 @@ namespace V3PowerMode
             if (busy) return;
             Task.Run(() =>
             {
-                int m = 0, f = -1;
+                int m = 0; var sn = Sensors.Unknown;
                 try { m = Ec.GetMode(); } catch { }
-                try { f = Ec.GetFanRpm(); } catch { }
-                ui.Post(_ => { currentMode = m; fanRpm = f; SetUi(); }, null);
+                try { sn = Ec.ReadSensors(); } catch { }
+                ui.Post(_ => { currentMode = m; sensors = sn; SetUi(); }, null);
             });
         }
 
@@ -567,7 +662,8 @@ namespace V3PowerMode
         {
             tray.Icon = icons[currentMode];
             string t = "V3 Power Mode — " + Names[currentMode];
-            if (fanRpm > 0) t += "\n" + L.T("Fan: ", "Ventilateur : ") + fanRpm + L.T(" RPM", " tr/min");
+            if (sensors.CpuTemp > 0) t += "\nCPU " + sensors.CpuTemp + " °C";
+            if (sensors.CpuFan > 0) t += (sensors.CpuTemp > 0 ? " · " : "\n") + sensors.CpuFan + L.T(" RPM", " tr/min");
             if (settings.Auto) t += "\n" + L.T("(auto AC/battery)", "(auto secteur/batterie)");
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
@@ -584,10 +680,28 @@ namespace V3PowerMode
                     t.Start();
                 }, null);
             }
-            else if (e.Mode == PowerModes.StatusChange && settings.Auto)
+            else if (e.Mode == PowerModes.StatusChange)
             {
-                ui.Post(_ => { if (Desired() != currentMode) ApplyDesired(); }, null);
+                ui.Post(_ =>
+                {
+                    if (settings.Auto && Desired() != currentMode) ApplyDesired();
+                    ApplyDisplay();
+                }, null);
             }
+        }
+
+        static string SensorText(int temp, int rpm)
+        {
+            string t = temp > 0 ? temp + " °C" : "? °C";
+            string f = rpm < 0 ? "?" : rpm == 0 ? L.T("fan stopped", "ventilateur arrêté") : rpm + L.T(" RPM", " tr/min");
+            return t + "  ·  " + f;
+        }
+
+        /// Lowest refresh rate on battery, highest on AC (only when the option is on)
+        void ApplyDisplay()
+        {
+            if (!settings.AutoHz) return;
+            try { Display.ApplyForPower(SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline); } catch { }
         }
 
         void RestartToFirmware()
@@ -679,7 +793,10 @@ namespace V3PowerMode
                     Ec.Init();
                     if (a == "status")
                     {
-                        Console.WriteLine("backend=" + Ec.BackendName + " mode=" + Ec.GetMode() + " fan=" + Ec.GetFanRpm());
+                        var s = Ec.ReadSensors();
+                        Console.WriteLine("backend=" + Ec.BackendName + " mode=" + Ec.GetMode() +
+                            " cpu_fan=" + s.CpuFan + " sys_fan=" + s.SysFan + " cpu_temp=" + s.CpuTemp + " sys_temp=" + s.SysTemp +
+                            " display=" + Display.Current() + "Hz (" + string.Join("/", Display.Frequencies()) + ")");
                         return 0;
                     }
                     int mode;

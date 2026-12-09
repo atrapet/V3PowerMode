@@ -819,11 +819,17 @@ namespace V3PowerMode
                 if (!created) return 0;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                try { Ec.Init(); }
-                catch (Exception ex)
+                // retry for a few seconds: right after an update or at logon, the previous driver
+                // instance may still be unloading
+                for (int attempt = 1; ; attempt++)
                 {
-                    MessageBox.Show(ex.Message, "V3 Power Mode", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return 1;
+                    try { Ec.Init(); break; }
+                    catch (Exception ex)
+                    {
+                        if (attempt < 5) { Thread.Sleep(2000); continue; }
+                        MessageBox.Show(ex.Message, "V3 Power Mode", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return 1;
+                    }
                 }
                 Application.Run(new TrayApp());
             }

@@ -36,7 +36,12 @@ Get-Process 'Minisforum Space' -ErrorAction SilentlyContinue | Stop-Process -For
 Start-Sleep -Milliseconds 500
 # A killed instance leaves the driver loaded (and WinRing0x64.sys locked): unload it
 sc.exe stop WinRing0_1_2_0 2>$null | Out-Null
-Start-Sleep -Milliseconds 500
+# wait (up to 10 s) until the driver is fully unloaded, so the new instance can load it again
+for ($i = 0; $i -lt 20; $i++) {
+    $q = sc.exe query WinRing0_1_2_0 2>$null | Out-String
+    if ($LASTEXITCODE -ne 0 -or $q -match 'STOPPED') { break }
+    Start-Sleep -Milliseconds 500
+}
 
 # 3. Copy files (driver files only when they differ, in case they are still locked)
 New-Item -ItemType Directory -Force $dest | Out-Null

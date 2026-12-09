@@ -491,6 +491,9 @@ namespace V3PowerMode
         readonly SynchronizationContext ui;
         readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
         readonly Control invoker = new Control();
+        public const string ExitEventName = "Global\\V3PowerMode_Exit";
+        EventWaitHandle exitEvent;
+        RegisteredWaitHandle exitWait;
 
         ToolStripMenuItem[] modeItems = new ToolStripMenuItem[4];
         ToolStripMenuItem cpuItem, sysItem, statusItem, autoItem, autoHzItem, startupItem;
@@ -522,6 +525,12 @@ namespace V3PowerMode
             };
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+            // The installer / uninstaller signal this event to close the app cleanly. Killing it while the
+            // WinRing0 driver is open leaves the driver unusable for a minute or more.
+            exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitEventName);
+            exitWait = ThreadPool.RegisterWaitForSingleObject(exitEvent,
+                (st, timedOut) => ui.Post(_ => ExitThread(), null), null, Timeout.Infinite, true);
 
             poll.Interval = 5000;
             poll.Tick += (s, e) => Refresh();
@@ -661,11 +670,38 @@ namespace V3PowerMode
         void SetUi()
         {
             tray.Icon = icons[currentMode];
-            // NotifyIcon.Text is capped at 63 chars: keep it to two short lines (worst case ~60)
             string t = "V3 Power Mode — " + Names[currentMode] + (settings.Auto ? " (auto)" : "");
             if (sensors.CpuTemp > 0) t += "\nCPU " + sensors.CpuTemp + " °C";
             if (sensors.CpuFan > 0) t += (sensors.CpuTemp > 0 ? " · " : "\n") + sensors.CpuFan + L.T(" RPM", " tr/min");
-            tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+            int hz = 0;
+            try { hz = Display.Current(); } catch { }
+            if (hz > 1) t += "\n" + L.T("Screen ", "Écran ") + hz + " Hz";
+            SetTrayText(t);
+        }
+
+        /// NotifyIcon.Text refuses more than 63 chars, while Windows accepts 127: set the private field
+        /// directly (stable in .NET Framework 4.x); fall back to a truncated text if that fails.
+        void SetTrayText(string t)
+        {
+            if (t.Length > 127) t = t.Substring(0, 127);
+            if (t.Length > 63)
+            {
+                try
+                {
+                    var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                    var field = typeof(NotifyIcon).GetField("text", flags);
+                    var update = typeof(NotifyIcon).GetMethod("UpdateIcon", flags);
+                    if (field != null && update != null)
+                    {
+                        field.SetValue(tray, t);
+                        if (tray.Visible) update.Invoke(tray, new object[] { true });
+                        return;
+                    }
+                }
+                catch { }
+                t = t.Substring(0, 63);
+            }
+            tray.Text = t;
         }
 
         void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
@@ -701,7 +737,7 @@ namespace V3PowerMode
         void ApplyDisplay()
         {
             if (!settings.AutoHz) return;
-            try { Display.ApplyForPower(SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline); } catch { }
+            try { if (Display.ApplyForPower(SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline) > 0) SetUi(); } catch { }
         }
 
         void RestartToFirmware()
@@ -732,6 +768,8 @@ namespace V3PowerMode
 
         protected override void ExitThreadCore()
         {
+            if (exitWait != null) exitWait.Unregister(null);
+            if (exitEvent != null) exitEvent.Dispose();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             poll.Stop();
             tray.Visible = false;
@@ -826,7 +864,8 @@ namespace V3PowerMode
                     try { Ec.Init(); break; }
                     catch (Exception ex)
                     {
-                        if (attempt < 5) { Thread.Sleep(2000); continue; }
+                        Log("init attempt " + attempt + ": " + ex.Message.Replace("\n", " | "));
+                        if (attempt < 15) { Thread.Sleep(2000); continue; }
                         MessageBox.Show(ex.Message, "V3 Power Mode", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         return 1;
                     }
@@ -837,5 +876,19 @@ namespace V3PowerMode
         }
 
         [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+
+        /// Appends to %APPDATA%\V3PowerMode\error.log (kept under ~64 KB)
+        static void Log(string msg)
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "V3PowerMode");
+                Directory.CreateDirectory(dir);
+                string f = Path.Combine(dir, "error.log");
+                if (File.Exists(f) && new FileInfo(f).Length > 65536) File.Delete(f);
+                File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+            catch { }
+        }
     }
 }

@@ -2,7 +2,19 @@
 $ErrorActionPreference = 'Continue'
 $dest = 'C:\Program Files\V3PowerMode'
 
-Get-Process V3PowerMode -ErrorAction SilentlyContinue | Stop-Process -Force
+# Ask V3PowerMode to exit cleanly (it unloads the WinRing0 driver); kill it only as a last resort.
+# Killing it while the driver is open leaves the driver unusable for a minute or more.
+function Stop-V3PowerMode {
+    if (-not (Get-Process V3PowerMode -ErrorAction SilentlyContinue)) { return }
+    $ev = $null
+    try { $ev = [System.Threading.EventWaitHandle]::OpenExisting('Global\V3PowerMode_Exit') } catch { }
+    if ($ev) {
+        [void]$ev.Set(); $ev.Dispose()
+        for ($i = 0; $i -lt 20 -and (Get-Process V3PowerMode -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+    }
+    Get-Process V3PowerMode -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+Stop-V3PowerMode
 Start-Sleep -Milliseconds 500
 Unregister-ScheduledTask -TaskName 'V3PowerMode' -Confirm:$false -ErrorAction SilentlyContinue
 

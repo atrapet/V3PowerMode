@@ -661,10 +661,10 @@ namespace V3PowerMode
         void SetUi()
         {
             tray.Icon = icons[currentMode];
-            string t = "V3 Power Mode — " + Names[currentMode];
+            // NotifyIcon.Text is capped at 63 chars: keep it to two short lines (worst case ~60)
+            string t = "V3 Power Mode — " + Names[currentMode] + (settings.Auto ? " (auto)" : "");
             if (sensors.CpuTemp > 0) t += "\nCPU " + sensors.CpuTemp + " °C";
             if (sensors.CpuFan > 0) t += (sensors.CpuTemp > 0 ? " · " : "\n") + sensors.CpuFan + L.T(" RPM", " tr/min");
-            if (settings.Auto) t += "\n" + L.T("(auto AC/battery)", "(auto secteur/batterie)");
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
 

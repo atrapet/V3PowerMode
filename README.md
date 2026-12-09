@@ -1,55 +1,90 @@
 # V3PowerMode
 
-Remplaçant léger de **Minisforum Space** pour changer le mode de puissance (Silencieux / Équilibré / Performance) de la tablette **Minisforum V3** (Ryzen 7 8840U).
+A lightweight replacement for **Minisforum Space**: it switches the power mode (Silent / Balanced / Performance) of the **Minisforum V3** tablet (Ryzen 7 8840U).
 
-C'est une app de 21 Ko qui vit dans la zone de notification, au lieu de l'app Electron de 150 Mo.
+It's a ~20 KB system tray app instead of the 150 MB Electron app. It exists because Minisforum Space stopped working on recent Windows 11 builds (see [Why Minisforum Space broke](#why-minisforum-space-broke)).
 
-## Fonctions
+## Features
 
-- Pastille dans la zone de notification : **S** bleu, **É** vert, **P** rouge. Un clic gauche ouvre le menu, avec de gros éléments pour le tactile.
-- Changement de mode **vérifié** : l'app relit le mode après l'avoir appliqué et réessaie jusqu'à 3 fois si besoin.
-- Vitesse du ventilateur affichée.
-- Réapplique le mode choisi au démarrage et au réveil de veille.
-- Option « Auto secteur / batterie », avec un mode pour chaque cas.
-- Démarrage avec Windows par tâche planifiée, sans invite UAC.
-- Ligne de commande : `V3PowerMode.exe silent|balanced|performance|status`
+- **Tray icon:** a colored badge shows the current mode, **S** blue, **B** green, **P** red. Left or right click opens a touch-friendly menu.
+- **Verified switching:** after applying a mode, the app reads it back from the EC and retries up to 3 times.
+- **Fan speed** shown in the menu and tooltip.
+- **Mode persistence:** your mode is re-applied at startup and after resume from sleep.
+- **Optional "Auto AC / battery":** pick a mode for each power source.
+- **Starts with Windows** through a scheduled task, so there's no UAC prompt at every logon.
+- **Command line:** `V3PowerMode.exe silent|balanced|performance|status`
+- **No mode lock:** unlike Minisforum Space, Performance mode is not blocked on battery.
+- **Languages:** English UI, French when Windows is in French.
 
-## Protocole EC (rétro-ingénierie de `minisforum.dll`)
+## Why Minisforum Space broke
 
-| Action | Port `0x6C` (commande) | Port `0x68` (données) | Réponse |
-|---|---|---|---|
-| Changer de mode | `0xDE` | `1` Silencieux / `2` Équilibré / `3` Performance | — |
-| Lire le mode | `0xDE` | `0x04` | `0xB0` / `0xB1` / `0xB2` |
-| Ventilateur | `0xD5` | `0x18` (octet bas), `0x19` (octet haut) | tr/min |
+Minisforum Space talks to the embedded controller (EC) through the **WinRing0** kernel driver. Recent Windows 11 updates add WinRing0 to the **Microsoft Vulnerable Driver Blocklist** because of [CVE-2020-14979](https://nvd.nist.gov/vuln/detail/CVE-2020-14979). The driver no longer loads, so Minisforum Space fails silently or does not start at all.
 
-Avant chaque écriture, attendre que le bit IBF (bit 1 du port `0x6C`) soit à 0. Avant chaque lecture, attendre que le bit OBF (bit 0) soit à 1.
+There is currently no alternative path. There's no vendor WMI interface, and no AMD PMF driver that would tie the Windows power slider to the firmware modes. The EC channel the V3 uses (ports `0x68/0x6C`) is not covered by [PawnIO](https://github.com/namazso/PawnIO.Modules)'s signed EC module, which only allows the standard `0x62/0x66` ports.
 
-## Prérequis et avertissement de sécurité
+## ⚠️ Requirements and security trade-off
 
-L'accès aux ports de l'EC passe par le pilote **WinRing0**. On utilise la version modifiée et signée par Minisforum, fournie avec Minisforum Space. Attention : dans cette version, `InitializeOls(char* driverDir)` prend un paramètre, le dossier qui contient `WinRing0x64.sys`.
+To let WinRing0 load, turn off **both** of these in **Windows Security > Device security > Core isolation**, then reboot:
 
-Windows 11 bloque ce pilote par défaut. Pour qu'il se charge, il faut désactiver dans **Sécurité Windows > Sécurité de l'appareil > Isolation du noyau** :
-- **Intégrité de la mémoire**
-- **Liste de blocage des pilotes vulnérables de Microsoft**
+1. **Memory integrity**
+2. **Microsoft Vulnerable Driver Blocklist** (often greyed out until memory integrity is off and you have rebooted once)
 
-puis redémarrer.
+**This lowers your system's security.** While the driver is loaded, any process on the machine can abuse it to read and write physical memory. V3PowerMode unloads the driver when you exit it, but it is normally running all the time. Only do this if you understand and accept the risk.
 
-⚠️ C'est une vraie baisse de sécurité. Tant que le pilote est chargé, sa faille connue (CVE-2020-14979) permet à n'importe quel programme d'accéder à la mémoire physique. L'app décharge le pilote quand on la quitte.
+## Build
 
-Les binaires WinRing0 ne sont **pas** inclus dans ce dépôt. `build.cmd` les copie depuis l'installation de Minisforum Space (`C:\Program Files\Minisforum Space\resources\assets\dll\`).
+You don't need to install anything. The build uses `csc.exe` from .NET Framework 4.x, which ships with Windows.
 
-## Compilation et installation
-
-Il n'y a rien à installer : on utilise le `csc.exe` de .NET Framework 4.x, présent sur Windows.
+Minisforum Space must be installed: `build.cmd` copies Minisforum's signed `WinRing0x64.dll` / `WinRing0x64.sys` from `C:\Program Files\Minisforum Space\resources\assets\dll\`. They are not redistributed in this repository.
 
 ```bat
 build.cmd
 ```
 
-Puis, **dans un PowerShell administrateur** :
+This produces `bin\V3PowerMode.exe` and copies the driver files next to it.
+
+## Install
+
+From an **elevated** PowerShell in the repository folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-`install.ps1` installe l'app dans `C:\Program Files\V3PowerMode`, désactive le lancement automatique de Minisforum Space, crée la tâche planifiée et lance l'app.
+This:
+
+- copies the app to `C:\Program Files\V3PowerMode`;
+- disables Minisforum Space autostart (without uninstalling it);
+- registers a `V3PowerMode` logon task with highest privileges;
+- starts the app.
+
+Settings are stored in `%APPDATA%\V3PowerMode\settings.ini`.
+
+To uninstall:
+
+1. Run `schtasks /delete /tn V3PowerMode /f` from an elevated prompt.
+2. Exit the app from its tray menu.
+3. Delete `C:\Program Files\V3PowerMode`.
+
+## EC protocol
+
+Reverse-engineered from `minisforum.dll` (Minisforum Space 1.0.4, BIOS 1.05).
+
+| Action | Command port `0x6C` | Data port `0x68` | Reply (read from `0x68`) |
+|---|---|---|---|
+| Set mode | `0xDE` | `1` Silent / `2` Balanced / `3` Performance | — |
+| Get mode | `0xDE` | `0x04` | `0xB0` / `0xB1` / `0xB2` → 1 / 2 / 3 |
+| Fan speed | `0xD5` | `0x18` (low byte), `0x19` (high byte) | RPM |
+
+- Before each write, wait until **IBF** (bit 1 of the status port `0x6C`) is clear.
+- Before reading a reply, wait until **OBF** (bit 0) is set.
+
+Note: Minisforum's build of WinRing0 differs from upstream. `InitializeOls(char* driverDir)` takes the folder that contains `WinRing0x64.sys`, and NULL means the folder of the executable.
+
+## Disclaimer
+
+This project is unofficial and not affiliated with Minisforum. It writes directly to the embedded controller, and you use it at your own risk. It has only been tested on a Minisforum V3 with BIOS 1.05.
+
+## License
+
+MIT

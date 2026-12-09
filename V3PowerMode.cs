@@ -1,10 +1,12 @@
-// V3PowerMode - remplaçant léger de Minisforum Space pour le changement de mode (Minisforum V3)
-// Protocole EC (rétro-ingénierie de minisforum.dll) :
-//   port commande/statut = 0x6C, port données = 0x68, bit0 statut = OBF, bit1 = IBF
-//   Écrire mode : cmd 0xDE, data = 1 (Silencieux) | 2 (Équilibré) | 3 (Performance)
-//   Lire mode   : cmd 0xDE, data 0x04 -> réponse 0xB0/0xB1/0xB2 = 1/2/3
-//   Ventilateur : cmd 0xD5, data 0x18 (octet bas) / 0x19 (octet haut)
-// Compilation : voir build.cmd (csc .NET Framework 4.x)
+// V3PowerMode - lightweight replacement for Minisforum Space's power mode switcher (Minisforum V3)
+//
+// EC protocol (reverse-engineered from minisforum.dll):
+//   command/status port = 0x6C, data port = 0x68, status bit0 = OBF, bit1 = IBF
+//   Set mode : cmd 0xDE, data = 1 (Silent) | 2 (Balanced) | 3 (Performance)
+//   Get mode : cmd 0xDE, data 0x04 -> reply 0xB0/0xB1/0xB2 = 1/2/3
+//   Fan RPM  : cmd 0xD5, data 0x18 (low byte) / 0x19 (high byte)
+//
+// Build: see build.cmd (csc from .NET Framework 4.x, ships with Windows)
 
 using System;
 using System.Collections.Generic;
@@ -12,6 +14,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -21,9 +24,16 @@ using Microsoft.Win32;
 
 namespace V3PowerMode
 {
+    /// UI strings: French if Windows is in French, English otherwise.
+    static class L
+    {
+        public static readonly bool Fr = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "fr";
+        public static string T(string en, string fr) { return Fr ? fr : en; }
+    }
+
     static class Ols
     {
-        // Version Minisforum de WinRing0 : InitializeOls prend le dossier contenant WinRing0x64.sys (NULL = dossier de l'exe)
+        // Minisforum's build of WinRing0: InitializeOls takes the folder containing WinRing0x64.sys (NULL = exe folder)
         [DllImport("WinRing0x64.dll", CharSet = CharSet.Ansi)] public static extern int InitializeOls(string driverDir);
         [DllImport("WinRing0x64.dll")] public static extern void DeinitializeOls();
         [DllImport("WinRing0x64.dll")] public static extern uint GetDllStatus();
@@ -46,9 +56,13 @@ namespace V3PowerMode
             int ok = Ols.InitializeOls(dir);
             uint st = Ols.GetDllStatus();
             if (ok == 0 || st != 0)
-                throw new EcException("Impossible de charger le pilote WinRing0 (statut " + st + ").\n" +
-                    "Lancez l'app en administrateur. Si Windows bloque le pilote (liste des pilotes vulnérables / Defender), " +
-                    "il faut l'autoriser.");
+                throw new EcException(L.T(
+                    "Could not load the WinRing0 driver (status " + st + ").\n" +
+                    "Run the app as administrator. If Windows blocks the driver, turn off Memory Integrity and the " +
+                    "Microsoft Vulnerable Driver Blocklist (Windows Security > Device security > Core isolation), then reboot.",
+                    "Impossible de charger le pilote WinRing0 (statut " + st + ").\n" +
+                    "Lancez l'app en administrateur. Si Windows bloque le pilote, désactivez l'Intégrité de la mémoire et la " +
+                    "Liste de blocage des pilotes vulnérables (Sécurité Windows > Sécurité de l'appareil > Isolation du noyau), puis redémarrez."));
             ready = true;
         }
 
@@ -61,7 +75,7 @@ namespace V3PowerMode
                 if ((Ols.ReadIoPortByte(CMD) & 0x02) == 0) return;
                 Thread.Sleep(10);
             }
-            throw new EcException("EC occupé (IBF)");
+            throw new EcException("EC busy (IBF)");
         }
 
         static void WaitObfSet()
@@ -71,7 +85,7 @@ namespace V3PowerMode
                 if ((Ols.ReadIoPortByte(CMD) & 0x01) != 0) return;
                 Thread.Sleep(5);
             }
-            throw new EcException("EC ne répond pas (OBF)");
+            throw new EcException("EC not responding (OBF)");
         }
 
         static void Send(byte cmd, byte data)
@@ -82,14 +96,14 @@ namespace V3PowerMode
 
         static byte Query(byte cmd, byte index)
         {
-            // vider un éventuel octet résiduel
+            // drain any stale byte left in the output buffer
             if ((Ols.ReadIoPortByte(CMD) & 0x01) != 0) Ols.ReadIoPortByte(DATA);
             Send(cmd, index);
             WaitObfSet();
             return Ols.ReadIoPortByte(DATA);
         }
 
-        /// 1..3, ou 0 si inconnu
+        /// 1..3, or 0 if unknown
         public static int GetMode()
         {
             lock (Gate)
@@ -116,7 +130,7 @@ namespace V3PowerMode
             }
         }
 
-        /// Applique puis relit pour vérifier (jusqu'à 3 essais).
+        /// Applies the mode, then reads it back to verify (up to 3 attempts).
         public static bool ApplyVerified(int mode)
         {
             for (int attempt = 0; attempt < 3; attempt++)
@@ -197,6 +211,7 @@ namespace V3PowerMode
             string o; return Run("/query /tn \"" + TaskName + "\"", out o) == 0;
         }
 
+        /// Logon task with highest privileges: starts elevated without a UAC prompt, also on battery.
         public static void Enable()
         {
             string exe = Application.ExecutablePath;
@@ -229,9 +244,13 @@ namespace V3PowerMode
 
     class TrayApp : ApplicationContext
     {
-        static readonly string[] Names = { "?", "Silencieux", "Équilibré", "Performance" };
+        static readonly string[] Names = {
+            "?",
+            L.T("Silent", "Silencieux"),
+            L.T("Balanced", "Équilibré"),
+            "Performance" };
         static readonly Color[] Colors = { Color.Gray, Color.FromArgb(52, 120, 246), Color.FromArgb(46, 160, 67), Color.FromArgb(230, 70, 50) };
-        static readonly string[] Letters = { "?", "S", "É", "P" };
+        static readonly string[] Letters = { "?", "S", L.T("B", "É"), "P" };
 
         readonly NotifyIcon tray = new NotifyIcon();
         readonly Icon[] icons = new Icon[4];
@@ -243,6 +262,7 @@ namespace V3PowerMode
         ToolStripMenuItem[] modeItems = new ToolStripMenuItem[4];
         ToolStripMenuItem fanItem, statusItem, autoItem, startupItem;
         ToolStripMenuItem[] acItems = new ToolStripMenuItem[4], dcItems = new ToolStripMenuItem[4];
+        Font regularFont, boldFont;
         int currentMode = 0, fanRpm = -1;
         bool busy;
 
@@ -260,7 +280,7 @@ namespace V3PowerMode
             {
                 if (e.Button == MouseButtons.Left)
                 {
-                    // clic gauche : ouvre le menu (pratique au doigt en mode tablette)
+                    // left click opens the menu too (handy with a finger in tablet mode)
                     var mi = typeof(NotifyIcon).GetMethod("ShowContextMenu",
                         System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                     if (mi != null) mi.Invoke(tray, null);
@@ -273,8 +293,8 @@ namespace V3PowerMode
             poll.Tick += (s, e) => Refresh();
             poll.Start();
 
-            // au lancement : réapplique le mode voulu (le firmware ne le garde pas toujours)
-            ApplyDesired("démarrage");
+            // on launch, re-apply the wanted mode (the firmware does not always keep it)
+            ApplyDesired();
         }
 
         int Desired()
@@ -286,9 +306,11 @@ namespace V3PowerMode
         void BuildMenu()
         {
             var m = new ContextMenuStrip();
-            m.Font = new Font("Segoe UI", 11f);   // gros pour le tactile
-            statusItem = new ToolStripMenuItem("Mode : ?") { Enabled = false };
-            fanItem = new ToolStripMenuItem("Ventilateur : ?") { Enabled = false };
+            m.Font = new Font("Segoe UI", 11f);   // large, touch friendly
+            regularFont = new Font(m.Font, FontStyle.Regular);
+            boldFont = new Font(m.Font, FontStyle.Bold);
+            statusItem = new ToolStripMenuItem("Mode: ?") { Enabled = false };
+            fanItem = new ToolStripMenuItem(L.T("Fan: ?", "Ventilateur : ?")) { Enabled = false };
             m.Items.Add(statusItem);
             m.Items.Add(fanItem);
             m.Items.Add(new ToolStripSeparator());
@@ -300,18 +322,18 @@ namespace V3PowerMode
             }
             m.Items.Add(new ToolStripSeparator());
 
-            autoItem = new ToolStripMenuItem("Auto secteur / batterie", null, (s, e) =>
+            autoItem = new ToolStripMenuItem(L.T("Auto AC / battery", "Auto secteur / batterie"), null, (s, e) =>
             {
-                settings.Auto = !settings.Auto; settings.Save(); UpdateMenu(); ApplyDesired("auto");
+                settings.Auto = !settings.Auto; settings.Save(); UpdateMenu(); ApplyDesired();
             });
             m.Items.Add(autoItem);
-            var ac = new ToolStripMenuItem("Sur secteur");
-            var dc = new ToolStripMenuItem("Sur batterie");
+            var ac = new ToolStripMenuItem(L.T("On AC power", "Sur secteur"));
+            var dc = new ToolStripMenuItem(L.T("On battery", "Sur batterie"));
             for (int i = 1; i <= 3; i++)
             {
                 int mode = i;
-                acItems[i] = new ToolStripMenuItem(Names[i], null, (s, e) => { settings.AcMode = mode; settings.Save(); UpdateMenu(); if (settings.Auto) ApplyDesired("auto"); });
-                dcItems[i] = new ToolStripMenuItem(Names[i], null, (s, e) => { settings.DcMode = mode; settings.Save(); UpdateMenu(); if (settings.Auto) ApplyDesired("auto"); });
+                acItems[i] = new ToolStripMenuItem(Names[i], null, (s, e) => { settings.AcMode = mode; settings.Save(); UpdateMenu(); if (settings.Auto) ApplyDesired(); });
+                dcItems[i] = new ToolStripMenuItem(Names[i], null, (s, e) => { settings.DcMode = mode; settings.Save(); UpdateMenu(); if (settings.Auto) ApplyDesired(); });
                 ac.DropDownItems.Add(acItems[i]);
                 dc.DropDownItems.Add(dcItems[i]);
             }
@@ -319,14 +341,14 @@ namespace V3PowerMode
             m.Items.Add(dc);
             m.Items.Add(new ToolStripSeparator());
 
-            startupItem = new ToolStripMenuItem("Démarrer avec Windows", null, (s, e) =>
+            startupItem = new ToolStripMenuItem(L.T("Start with Windows", "Démarrer avec Windows"), null, (s, e) =>
             {
                 try { if (Startup.IsEnabled()) Startup.Disable(); else Startup.Enable(); }
-                catch (Exception ex) { Balloon("Erreur", ex.Message, ToolTipIcon.Error); }
+                catch (Exception ex) { Balloon(L.T("Error", "Erreur"), ex.Message, ToolTipIcon.Error); }
                 UpdateMenu();
             });
             m.Items.Add(startupItem);
-            m.Items.Add(new ToolStripMenuItem("Quitter", null, (s, e) => ExitThread()));
+            m.Items.Add(new ToolStripMenuItem(L.T("Exit", "Quitter"), null, (s, e) => ExitThread()));
             m.Opening += (s, e) => UpdateMenu();
             tray.ContextMenuStrip = m;
         }
@@ -336,14 +358,14 @@ namespace V3PowerMode
             for (int i = 1; i <= 3; i++)
             {
                 modeItems[i].Checked = currentMode == i;
-                modeItems[i].Font = new Font(modeItems[i].Owner != null ? modeItems[i].Owner.Font : SystemFonts.MenuFont,
-                    currentMode == i ? FontStyle.Bold : FontStyle.Regular);
+                modeItems[i].Font = currentMode == i ? boldFont : regularFont;
                 acItems[i].Checked = settings.AcMode == i;
                 dcItems[i].Checked = settings.DcMode == i;
             }
             autoItem.Checked = settings.Auto;
-            statusItem.Text = "Mode : " + Names[currentMode] + (busy ? " (changement…)" : "");
-            fanItem.Text = "Ventilateur : " + (fanRpm < 0 ? "?" : fanRpm == 0 ? "arrêté" : fanRpm + " tr/min");
+            statusItem.Text = L.T("Mode: ", "Mode : ") + Names[currentMode] + (busy ? L.T(" (switching…)", " (changement…)") : "");
+            fanItem.Text = L.T("Fan: ", "Ventilateur : ") +
+                (fanRpm < 0 ? "?" : fanRpm == 0 ? L.T("stopped", "arrêté") : fanRpm + L.T(" RPM", " tr/min"));
             try { startupItem.Checked = Startup.IsEnabled(); } catch { }
         }
 
@@ -356,12 +378,12 @@ namespace V3PowerMode
             }
             settings.Mode = mode;
             settings.Save();
-            Apply(mode, true);
+            Apply(mode);
         }
 
-        void ApplyDesired(string why) { Apply(Desired(), false); }
+        void ApplyDesired() { Apply(Desired()); }
 
-        void Apply(int mode, bool notify)
+        void Apply(int mode)
         {
             busy = true; SetUi();
             Task.Run(() =>
@@ -371,8 +393,9 @@ namespace V3PowerMode
                 ui.Post(_ =>
                 {
                     busy = false;
-                    if (!ok) Balloon("V3 Power Mode", err ?? ("Le mode " + Names[mode] + " n'a pas pu être appliqué."), ToolTipIcon.Warning);
-                    else if (notify) { /* l'icône suffit */ }
+                    if (!ok) Balloon("V3 Power Mode", err ?? L.T(
+                        "Could not apply the " + Names[mode] + " mode.",
+                        "Le mode " + Names[mode] + " n'a pas pu être appliqué."), ToolTipIcon.Warning);
                     Refresh();
                 }, null);
             });
@@ -394,8 +417,8 @@ namespace V3PowerMode
         {
             tray.Icon = icons[currentMode];
             string t = "V3 Power Mode — " + Names[currentMode];
-            if (fanRpm > 0) t += "\nVentilateur : " + fanRpm + " tr/min";
-            if (settings.Auto) t += "\n(auto secteur/batterie)";
+            if (fanRpm > 0) t += "\n" + L.T("Fan: ", "Ventilateur : ") + fanRpm + L.T(" RPM", " tr/min");
+            if (settings.Auto) t += "\n" + L.T("(auto AC/battery)", "(auto secteur/batterie)");
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
         }
 
@@ -403,14 +426,17 @@ namespace V3PowerMode
         {
             if (e.Mode == PowerModes.Resume)
             {
-                // laisse l'EC se réveiller puis réapplique
-                var t = new System.Windows.Forms.Timer { Interval = 3000 };
-                t.Tick += (s, a) => { t.Stop(); t.Dispose(); ApplyDesired("réveil"); };
-                ui.Post(_ => t.Start(), null);
+                // give the EC time to wake up, then re-apply
+                ui.Post(_ =>
+                {
+                    var t = new System.Windows.Forms.Timer { Interval = 3000 };
+                    t.Tick += (s, a) => { t.Stop(); t.Dispose(); ApplyDesired(); };
+                    t.Start();
+                }, null);
             }
             else if (e.Mode == PowerModes.StatusChange && settings.Auto)
             {
-                ui.Post(_ => { if (Desired() != currentMode) ApplyDesired("alimentation"); }, null);
+                ui.Post(_ => { if (Desired() != currentMode) ApplyDesired(); }, null);
             }
         }
 
@@ -434,7 +460,7 @@ namespace V3PowerMode
 
         static Icon MakeIcon(string letter, Color c)
         {
-            int sz = SystemInformation.SmallIconSize.Width * 2; // net sur écran HiDPI
+            int sz = SystemInformation.SmallIconSize.Width * 2; // crisp on HiDPI screens
             if (sz < 32) sz = 32;
             using (var bmp = new Bitmap(sz, sz))
             using (var g = Graphics.FromImage(bmp))
@@ -469,7 +495,7 @@ namespace V3PowerMode
         [STAThread]
         static int Main(string[] args)
         {
-            // Mode ligne de commande : V3PowerMode.exe silent|balanced|performance|status
+            // Command line: V3PowerMode.exe silent|balanced|performance|status
             if (args.Length > 0)
             {
                 AttachConsole(-1);
@@ -493,10 +519,10 @@ namespace V3PowerMode
                         return 2;
                     }
                     bool ok = Ec.ApplyVerified(mode);
-                    Console.WriteLine(ok ? "OK mode=" + mode : "ECHEC");
+                    Console.WriteLine(ok ? "OK mode=" + mode : "FAILED");
                     return ok ? 0 : 1;
                 }
-                catch (Exception ex) { Console.WriteLine("Erreur: " + ex.Message); return 1; }
+                catch (Exception ex) { Console.WriteLine("Error: " + ex.Message); return 1; }
                 finally { Ec.Shutdown(); }
             }
 

@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -380,6 +381,51 @@ namespace V3PowerMode
         }
     }
 
+    /// Reports screen on / off / dimmed through GUID_CONSOLE_DISPLAY_STATE power notifications.
+    /// Modern standby turns the screen off without a classic suspend, so this is the reliable signal.
+    sealed class DisplayStateWatcher : NativeWindow, IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct POWERBROADCAST_SETTING { public Guid PowerSetting; public uint DataLength; public byte Data; }
+        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
+        [DllImport("user32.dll")] static extern bool UnregisterPowerSettingNotification(IntPtr h);
+        static Guid GUID_CONSOLE_DISPLAY_STATE = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+        const int WM_POWERBROADCAST = 0x0218, PBT_POWERSETTINGCHANGE = 0x8013;
+
+        readonly Action<int> onChange;
+        IntPtr reg;
+        public bool IsOn { get; private set; }
+
+        public DisplayStateWatcher(Action<int> onChange)
+        {
+            this.onChange = onChange;
+            IsOn = true;
+            CreateHandle(new CreateParams());
+            reg = RegisterPowerSettingNotification(Handle, ref GUID_CONSOLE_DISPLAY_STATE, 0);
+            if (reg == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_POWERBROADCAST && (int)m.WParam == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+            {
+                var s = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(m.LParam, typeof(POWERBROADCAST_SETTING));
+                if (s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                {
+                    IsOn = s.Data != 0;   // 0 = off, 1 = on, 2 = dimmed (still visible)
+                    onChange(s.Data);
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (reg != IntPtr.Zero) { UnregisterPowerSettingNotification(reg); reg = IntPtr.Zero; }
+            DestroyHandle();
+        }
+    }
+
     class Settings
     {
         public int Mode = 2, AcMode = 3, DcMode = 2;
@@ -494,6 +540,8 @@ namespace V3PowerMode
         public const string ExitEventName = "Global\\V3PowerMode_Exit";
         EventWaitHandle exitEvent;
         RegisteredWaitHandle exitWait;
+        DisplayStateWatcher displayWatch;
+        bool displayPending;
 
         ToolStripMenuItem[] modeItems = new ToolStripMenuItem[4];
         ToolStripMenuItem cpuItem, sysItem, statusItem, autoItem, autoHzItem, startupItem;
@@ -525,6 +573,10 @@ namespace V3PowerMode
             };
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            try { displayWatch = new DisplayStateWatcher(OnDisplayState); }
+            catch (Exception ex) { Program.Log("display watcher unavailable: " + ex.Message); }
+            Program.Log("started (backend " + Ec.BackendName + ", screen " + Display.Current() + " Hz, " +
+                (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline ? "battery" : "AC") + ")");
 
             // The installer / uninstaller signal this event to close the app cleanly. Killing it while the
             // WinRing0 driver is open leaves the driver unusable for a minute or more.
@@ -538,7 +590,7 @@ namespace V3PowerMode
 
             // on launch, re-apply the wanted mode (the firmware does not always keep it)
             ApplyDesired();
-            ApplyDisplay();
+            ApplyDisplay("startup");
         }
 
         int Desired()
@@ -588,7 +640,7 @@ namespace V3PowerMode
             autoHzItem = new ToolStripMenuItem(L.T("Screen: low Hz on battery", "Écran : Hz réduits sur batterie"), null, (s, e) =>
             {
                 settings.AutoHz = !settings.AutoHz; settings.Save(); UpdateMenu();
-                if (settings.AutoHz) ApplyDisplay();
+                if (settings.AutoHz) ApplyDisplay("option turned on");
             });
             m.Items.Add(autoHzItem);
             m.Items.Add(new ToolStripSeparator());
@@ -706,6 +758,12 @@ namespace V3PowerMode
 
         void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
+            if (e.Mode == PowerModes.Suspend) Program.Log("suspend");
+            else if (e.Mode == PowerModes.Resume) Program.Log("resume");
+            else if (e.Mode == PowerModes.StatusChange)
+                Program.Log("power status: " + SystemInformation.PowerStatus.PowerLineStatus + ", battery " +
+                    (int)(SystemInformation.PowerStatus.BatteryLifePercent * 100) + " %");
+
             if (e.Mode == PowerModes.Resume)
             {
                 // give the EC time to wake up, then re-apply
@@ -721,7 +779,7 @@ namespace V3PowerMode
                 ui.Post(_ =>
                 {
                     if (settings.Auto && Desired() != currentMode) ApplyDesired();
-                    ApplyDisplay();
+                    ApplyDisplay("power source changed");
                 }, null);
             }
         }
@@ -733,11 +791,43 @@ namespace V3PowerMode
             return t + "  ·  " + f;
         }
 
-        /// Lowest refresh rate on battery, highest on AC (only when the option is on)
-        void ApplyDisplay()
+        /// Lowest refresh rate on battery, highest on AC (only when the option is on).
+        /// Never while the screen is off (modern standby): changing the display mode then may leave the
+        /// panel black on wake. The change is deferred until the screen is back on.
+        void ApplyDisplay(string reason = "")
         {
             if (!settings.AutoHz) return;
-            try { if (Display.ApplyForPower(SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline) > 0) SetUi(); } catch { }
+            bool battery = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline;
+            if (displayWatch != null && !displayWatch.IsOn)
+            {
+                if (!displayPending) Program.Log("display: change deferred, screen is off (" + (battery ? "battery" : "AC") + ", " + reason + ")");
+                displayPending = true;
+                return;
+            }
+            displayPending = false;
+            try
+            {
+                int before = Display.Current();
+                int set = Display.ApplyForPower(battery);
+                if (set > 0)
+                {
+                    Program.Log("display: " + before + " Hz -> " + set + " Hz (" + (battery ? "battery" : "AC") + ", " + reason + ")");
+                    SetUi();
+                }
+            }
+            catch (Exception ex) { Program.Log("display: change failed: " + ex.Message); }
+        }
+
+        void OnDisplayState(int s)
+        {
+            Program.Log("screen " + (s == 0 ? "off" : s == 1 ? "on" : s == 2 ? "dimmed" : "state " + s));
+            if (s == 1 && displayPending)
+            {
+                // give the panel a moment to settle after waking before switching modes
+                var t = new System.Windows.Forms.Timer { Interval = 2000 };
+                t.Tick += (o, a) => { t.Stop(); t.Dispose(); ApplyDisplay("screen back on"); };
+                t.Start();
+            }
         }
 
         void RestartToFirmware()
@@ -771,6 +861,7 @@ namespace V3PowerMode
             if (exitWait != null) exitWait.Unregister(null);
             if (exitEvent != null) exitEvent.Dispose();
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            if (displayWatch != null) displayWatch.Dispose();
             poll.Stop();
             tray.Visible = false;
             tray.Dispose();
@@ -877,15 +968,20 @@ namespace V3PowerMode
 
         [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
 
-        /// Appends to %APPDATA%\V3PowerMode\error.log (kept under ~64 KB)
-        static void Log(string msg)
+        /// Appends to %APPDATA%\V3PowerMode\V3PowerMode.log (previous file kept as .old past ~256 KB)
+        public static void Log(string msg)
         {
             try
             {
                 string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "V3PowerMode");
                 Directory.CreateDirectory(dir);
-                string f = Path.Combine(dir, "error.log");
-                if (File.Exists(f) && new FileInfo(f).Length > 65536) File.Delete(f);
+                string f = Path.Combine(dir, "V3PowerMode.log");
+                if (File.Exists(f) && new FileInfo(f).Length > 262144)
+                {
+                    string old = f + ".old";
+                    if (File.Exists(old)) File.Delete(old);
+                    File.Move(f, old);
+                }
                 File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
             }
             catch { }

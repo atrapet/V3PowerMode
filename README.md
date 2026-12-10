@@ -15,7 +15,8 @@ It's a ~20 KB system tray app instead of the 150 MB Electron app. It exists beca
 - **Command line:** `V3PowerMode.exe silent|balanced|performance|status`
 - **"Restart into BIOS"** menu item, with a confirmation prompt.
 - **CPU and system temperatures and both fan speeds** in the menu (read from the EC, refreshed every 5 s).
-- **"Screen: low Hz on battery"** (optional): switches the panel to 60 Hz when unplugged and back to 165 Hz on AC. This is the single biggest battery saver on the V3. It uses the standard Windows display API, so no driver is needed.
+- **"Screen: low Hz on battery"** (optional): switches the panel to 60 Hz when unplugged and back to 165 Hz on AC. This is the single biggest battery saver on the V3. It uses the standard Windows display API, so no driver is needed. The switch never happens while the screen is off (modern standby): it waits until the screen is back on.
+- **Log** in `%APPDATA%\V3PowerMode\V3PowerMode.log`: startup, sleep/wake, screen on/off, power source changes and every refresh-rate switch.
 - **No mode lock:** unlike Minisforum Space, Performance mode is not blocked on battery.
 - **Languages:** English UI, French when Windows is in French.
 

@@ -528,8 +528,8 @@ namespace V3PowerMode
             L.T("Silent", "Silencieux"),
             L.T("Balanced", "Équilibré"),
             "Performance" };
-        static readonly Color[] Colors = { Color.Gray, Color.FromArgb(52, 120, 246), Color.FromArgb(46, 160, 67), Color.FromArgb(230, 70, 50) };
-        static readonly string[] Letters = { "?", "S", L.T("B", "É"), "P" };
+        // unknown (grey), silent (dim slate), balanced (green), performance (red-orange)
+        static readonly Color[] Colors = { Color.FromArgb(139, 143, 150), Color.FromArgb(82, 90, 102), Color.FromArgb(46, 158, 74), Color.FromArgb(229, 67, 46) };
 
         readonly NotifyIcon tray = new NotifyIcon();
         readonly Icon[] icons = new Icon[4];
@@ -555,7 +555,7 @@ namespace V3PowerMode
         {
             invoker.CreateControl();
             ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-            for (int i = 0; i < 4; i++) icons[i] = MakeIcon(Letters[i], Colors[i]);
+            for (int i = 0; i < 4; i++) icons[i] = MakeIcon(i);
 
             BuildMenu();
             tray.Icon = icons[0];
@@ -615,7 +615,7 @@ namespace V3PowerMode
             for (int i = 1; i <= 3; i++)
             {
                 int mode = i;
-                modeItems[i] = new ToolStripMenuItem(Names[i], BulletImage(Colors[i]), (s, e) => UserPick(mode));
+                modeItems[i] = new ToolStripMenuItem(Names[i], BulletImage(i), (s, e) => UserPick(mode));
                 m.Items.Add(modeItems[i]);
             }
             m.Items.Add(new ToolStripSeparator());
@@ -871,19 +871,66 @@ namespace V3PowerMode
 
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
 
-        static Icon MakeIcon(string letter, Color c)
+        static GraphicsPath RoundRect(float x, float y, float w, float h, float r)
+        {
+            var p = new GraphicsPath();
+            float d = r * 2;
+            p.AddArc(x, y, d, d, 180, 90);
+            p.AddArc(x + w - d, y, d, d, 270, 90);
+            p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            p.AddArc(x, y + h - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        /// Draws the icon of a mode on a 32-unit grid scaled to sz pixels: a full rounded square in the
+        /// mode's colour with a bold white pictogram (moon, level seesaw, lightning bolt, question mark).
+        static void DrawModeIcon(Graphics g, int mode, float sz)
+        {
+            var state = g.Save();
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(sz / 32f, sz / 32f);
+            using (var bg = new SolidBrush(Colors[mode]))
+            using (var box = RoundRect(0, 0, 32, 32, 8))
+                g.FillPath(bg, box);
+            var w = Brushes.White;
+            switch (mode)
+            {
+                case 1: // silent: dim crescent moon
+                    using (var moon = new SolidBrush(Color.FromArgb(195, 202, 212))) g.FillEllipse(moon, 4.5f, 7f, 20, 20);
+                    using (var cut = new SolidBrush(Colors[1])) g.FillEllipse(cut, 12f, 3.5f, 17, 17);
+                    break;
+                case 2: // balanced: level beam on a pivot
+                    using (var beam = RoundRect(3.5f, 10f, 25f, 5f, 2.5f)) g.FillPath(w, beam);
+                    var pivot = new[] { new PointF(16, 14), new PointF(8.5f, 26.5f), new PointF(23.5f, 26.5f) };
+                    g.FillPolygon(w, pivot);
+                    using (var pen = new Pen(Color.White, 1.5f) { LineJoin = LineJoin.Round }) g.DrawPolygon(pen, pivot);
+                    break;
+                case 3: // performance: big lightning bolt
+                    var bolt = new[] { new PointF(19, 2.5f), new PointF(6.5f, 18), new PointF(14.5f, 18),
+                                       new PointF(12, 29.5f), new PointF(25.5f, 13), new PointF(17.5f, 13) };
+                    g.FillPolygon(w, bolt);
+                    using (var pen = new Pen(Color.White, 1.2f) { LineJoin = LineJoin.Round }) g.DrawPolygon(pen, bolt);
+                    break;
+                default: // unknown
+                    using (var f = new Font("Segoe UI Black", 22, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                        g.DrawString("?", f, w, new RectangleF(0, 1, 32, 32), sf);
+                    break;
+            }
+            g.Restore(state);
+        }
+
+        static Icon MakeIcon(int mode)
         {
             int sz = SystemInformation.SmallIconSize.Width * 2; // crisp on HiDPI screens
             if (sz < 32) sz = 32;
             using (var bmp = new Bitmap(sz, sz))
             using (var g = Graphics.FromImage(bmp))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                using (var b = new SolidBrush(c)) g.FillEllipse(b, 1, 1, sz - 2, sz - 2);
-                using (var f = new Font("Segoe UI", sz * 0.48f, FontStyle.Bold, GraphicsUnit.Pixel))
-                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString(letter, f, Brushes.White, new RectangleF(0, sz * 0.03f, sz, sz), sf);
+                DrawModeIcon(g, mode, sz);
                 IntPtr h = bmp.GetHicon();
                 var ic = (Icon)Icon.FromHandle(h).Clone();
                 DestroyIcon(h);
@@ -891,14 +938,10 @@ namespace V3PowerMode
             }
         }
 
-        static Image BulletImage(Color c)
+        static Image BulletImage(int mode)
         {
             var bmp = new Bitmap(16, 16);
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var b = new SolidBrush(c)) g.FillEllipse(b, 2, 2, 12, 12);
-            }
+            using (var g = Graphics.FromImage(bmp)) DrawModeIcon(g, mode, 16);
             return bmp;
         }
     }

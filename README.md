@@ -6,7 +6,7 @@ It's a ~20 KB system tray app instead of the 150 MB Electron app. It exists beca
 
 ## Features
 
-- **Tray icon:** a colored badge shows the current mode, **S** blue, **B** green, **P** red. Left or right click opens a touch-friendly menu.
+- **Tray icon:** an icon shows the current mode: a dim moon for Silent, a level seesaw (green) for Balanced, a lightning bolt (red) for Performance. Left or right click opens a touch-friendly menu.
 - **Verified switching:** after applying a mode, the app reads it back from the EC and retries up to 3 times.
 - **Fan speed** shown in the menu and tooltip.
 - **Mode persistence:** your mode is re-applied at startup and after resume from sleep.
